@@ -1,0 +1,177 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Deploys a static website (NGINX) on ECS Fargate behind an Application Load Balancer
+
+Parameters:
+  ImageUri:
+    Type: String
+    Description: Full ECR image URI (e.g. 123456789012.dkr.ecr.us-east-1.amazonaws.com/portfolio-static-nginx:latest)
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC ID (use default VPC or custom)
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: At least 2 public subnets (for ALB & tasks)
+  ClusterName:
+    Type: String
+    Default: portfolio-fargate-cluster
+    Description: Name of the ECS Cluster
+
+Resources:
+  # -----------------------------
+  # Security Groups
+  # -----------------------------
+  ALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow HTTP to ALB
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+
+  TaskSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow traffic from ALB to ECS tasks
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref ALBSecurityGroup
+
+  PortfolioLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete          # Optional: Delete, Retain, or Snapshot (default is Retain)
+    UpdateReplacePolicy: Delete     # Optional: useful for updates
+    Properties:
+      LogGroupName: /ecs/portfolio-static
+      RetentionInDays: 7                 # Optional: keep logs 7 days (default is indefinite)
+  # -----------------------------
+  # ECS Cluster
+  # -----------------------------
+  ECSCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Ref ClusterName
+      CapacityProviders:
+        - FARGATE
+
+  # -----------------------------
+  # Task Execution Role (pull image, logs)
+  # -----------------------------
+  TaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+
+  # -----------------------------
+  # Task Definition (NGINX static site)
+  # -----------------------------
+  PortfolioTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: portfolio-static-task
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      Cpu: '256'          # 0.25 vCPU
+      Memory: '512'       # 0.5 GB
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: nginx-container
+          Image: !Ref ImageUri
+          Essential: true
+          PortMappings:
+            - ContainerPort: 80
+              Protocol: tcp
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: /ecs/portfolio-static
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: nginx
+
+  # -----------------------------
+  # Application Load Balancer
+  # -----------------------------
+  ApplicationLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: portfolio-alb
+      Scheme: internet-facing
+      Type: application
+      SecurityGroups:
+        - !Ref ALBSecurityGroup
+      Subnets: !Ref SubnetIds
+
+  # -----------------------------
+  # Target Group (for Fargate tasks)
+  # -----------------------------
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      HealthCheckPath: /
+      HealthCheckProtocol: HTTP
+      Port: 80
+      Protocol: HTTP
+      TargetType: ip          # Required for Fargate (awsvpc mode)
+      VpcId: !Ref VpcId
+
+  # -----------------------------
+  # ALB Listener (HTTP:80)
+  # -----------------------------
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+      LoadBalancerArn: !Ref ApplicationLoadBalancer
+      Port: 80
+      Protocol: HTTP
+
+  # -----------------------------
+  # ECS Service (Fargate)
+  # -----------------------------
+  PortfolioService:
+    Type: AWS::ECS::Service
+    DependsOn: Listener
+    Properties:
+      Cluster: !Ref ECSCluster
+      ServiceName: portfolio-service
+      TaskDefinition: !Ref PortfolioTaskDefinition
+      DesiredCount: 1
+      LaunchType: FARGATE
+      PlatformVersion: LATEST
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED     # For simplicity (public IP); set DISABLED + private subnets + NAT for production
+          SecurityGroups:
+            - !Ref TaskSecurityGroup
+          Subnets: !Ref SubnetIds
+      LoadBalancers:
+        - ContainerName: nginx-container
+          ContainerPort: 80
+          TargetGroupArn: !Ref TargetGroup
+
+Outputs:
+  ClusterName:
+    Description: ECS Cluster Name
+    Value: !Ref ECSCluster
+  ServiceName:
+    Description: ECS Service Name
+    Value: !Ref PortfolioService
+  ALBDnsName:
+    Description: Public URL of your static website
+    Value: !GetAtt ApplicationLoadBalancer.DNSName
